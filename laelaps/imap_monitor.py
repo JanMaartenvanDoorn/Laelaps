@@ -18,7 +18,10 @@ from laelaps.config_model import ConfigModel
 from laelaps.database_repository import DatabaseRepository
 from laelaps.email_headers_models import EmailHeaders, Result
 from laelaps.email_headers_parser import SERVER_SIDE_CHECKS, EmailHeadersParser
-from laelaps.imap_repository import IMAPRepository
+from laelaps.imap_repository import CONNECTION_ERRORS, IMAPRepository
+
+INITIAL_RECONNECT_DELAY: int = 5  # Seconds to wait before the first reconnect
+MAXIMUM_RECONNECT_DELAY: int = 300  # Upper limit of the wait, it doubles every time
 
 
 class SignalHandler:
@@ -50,9 +53,10 @@ class SignalHandler:
 async def idle_loop(
     host: str, username: str, password: SecretStr, mailbox: str, config: dict
 ) -> None:
-    """Start the idle loop.
+    """Monitor the mailbox and reconnect when the connection is lost.
 
-    Handles the actual imap IDLE loop that monitors for new messages on the server.
+    The wait before a reconnect doubles after each failure. It starts again at the initial value when a connection
+    lasted longer than the maximum wait.
 
     :param username: Username to log in to the imap server
     :param password: Password to log in to the imap server
@@ -62,7 +66,54 @@ async def idle_loop(
 
     """
     signal_handler = SignalHandler()
+    logger = structlog.getLogger("Imap Monitor")
+    loop = asyncio.get_running_loop()
+    delay = INITIAL_RECONNECT_DELAY
 
+    while True:
+        started = loop.time()
+        try:
+            await monitor_mailbox(
+                host, username, password, mailbox, config, signal_handler
+            )
+            return
+        except CONNECTION_ERRORS as exception:
+            if loop.time() - started > MAXIMUM_RECONNECT_DELAY:
+                delay = INITIAL_RECONNECT_DELAY
+            logger.warning(
+                "Connection lost, reconnecting.",
+                error=repr(exception),
+                wait_seconds=delay,
+            )
+
+        # Sleep in short steps, so that a termination signal is handled quickly
+        for _ in range(delay):
+            if not signal_handler.keep_monitoring():
+                return
+            await asyncio.sleep(1)
+        delay = min(delay * 2, MAXIMUM_RECONNECT_DELAY)
+
+
+async def monitor_mailbox(
+    host: str,
+    username: str,
+    password: SecretStr,
+    mailbox: str,
+    config: dict,
+    signal_handler: SignalHandler,
+) -> None:
+    """Monitor the mailbox over a single connection.
+
+    Handles the actual imap IDLE loop that monitors for new messages on the server.
+
+    :param host: Host of the imap server
+    :param username: Username to log in to the imap server
+    :param password: Password to log in to the imap server
+    :param mailbox: Folder that needs to be monitored
+    :param config: Dict that contains user config.
+    :param signal_handler: Tells when to stop monitoring.
+
+    """
     # Start context manager
     async with IMAPRepository(
         host=host, username=username, password=password, mailbox=mailbox
@@ -79,7 +130,7 @@ async def idle_loop(
             email_uids = await imap_repository.get_uids_new_messages()
 
             # Handle the new emails, usually this is only one. However in the event that there are multiple new messages we process all of them.
-            for uid in email_uids:
+            for uid in email_uids or []:
                 # Get the new email message from the server.
                 binary_email_headers = (
                     await imap_repository.get_raw_new_email_headers_from_server(uid)
@@ -103,6 +154,9 @@ async def idle_loop(
 
 def decide_target_folder(email_headers: EmailHeaders, config: dict) -> str:
     """Validate email message and decide to which folder the message has to be moved.
+
+    A message passes when all checks on the sender pass, and the alias has a valid signature or is registered for the
+    domain of the sender.
 
     :param email_headers: Parsed email headers.
     :param config: Dict that contains user config.
@@ -149,11 +203,13 @@ def decide_target_folder(email_headers: EmailHeaders, config: dict) -> str:
     )
 
     # Check if email was transferred using TLS
-    for transfer in email_headers.received:
-        # For now ok if any of the transactions used TLS
-        # TODO make this more advanced such that TLS is required for all transactions outside own MTA's
-        if transfer.tls:
-            validations.update({"tls": True})
+    # For now ok if any of the transactions used TLS
+    # TODO make this more advanced such that TLS is required for all transactions outside own MTA's
+    validations["tls"] = any(transfer.tls for transfer in email_headers.received)
+
+    sender_is_trusted = all(
+        passed for name, passed in validations.items() if name != "alias_verification"
+    )
 
     # Validate if alias was registered for sending domain
     # Get relations for this alias (to_address)
@@ -168,12 +224,14 @@ def decide_target_folder(email_headers: EmailHeaders, config: dict) -> str:
     allowed_domain_pattern = re.compile(
         r"([a-z0-9]*?\.){0,3}?" + from_domain.replace(".", r"\.")
     )
-    validations["send_from_allowed_domain"] = False
-    for domain in allowed_domains:
-        if allowed_domain_pattern.match(domain):
-            validations.update({"send_from_allowed_domain": True})
+    # Match the full domain, otherwise "from.co" is accepted when "from.com" is registered
+    validations["send_from_allowed_domain"] = any(
+        allowed_domain_pattern.fullmatch(domain) for domain in allowed_domains
+    )
 
-    if all(list(validations.values())) or validations["send_from_allowed_domain"]:
+    if sender_is_trusted and (
+        validations["alias_verification"] or validations["send_from_allowed_domain"]
+    ):
         logger.info(
             "Validation passed.", **validations, alias=email_headers.to_address[0]
         )

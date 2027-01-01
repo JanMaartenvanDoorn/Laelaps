@@ -17,6 +17,10 @@ As a bonus, albeit rather experimental, Laelaps can perform other checks on inco
 - Check wether the email was send with TLS enabled
 - Check wether the sending email address exists
 
+A message passes when all of these checks on the sender (SPF, DKIM, DMARC, TLS and the sending address) pass, and the alias either has a valid signature or is registered for the domain of the sender.
+
+When the connection to the IMAP server is lost, Laelaps reconnects. The wait between attempts grows from 5 seconds to 5 minutes.
+
 Laelaps moves incoming messages either to an inbox folder for messages that passed validation or to a folder that failed validation.
 
 ## Install

@@ -2,6 +2,7 @@
 #
 # SPDX-License-Identifier: MPL-2.0
 
+import asyncio
 import ssl
 import unittest
 from unittest import mock
@@ -260,3 +261,58 @@ class TestImapSSLClient(unittest.IsolatedAsyncioTestCase):
         )
         initialized_mock_client.select.assert_called_once_with(mailbox=mailbox)
         initialized_mock_client.logout.assert_called_once()
+
+
+@mock.patch("laelaps.imap_repository.aioimaplib.IMAP4_SSL")
+class TestLostConnection(unittest.IsolatedAsyncioTestCase):
+    def _repository(self, mock_client, **kwargs):
+        self.task = mock.MagicMock()
+        self.client = mock_client.return_value = mock.AsyncMock()
+        self.client.tasks = {self.task}
+        self.client.protocol = mock.MagicMock()
+        return IMAPRepository("USER", SecretStr("PASSWORD"), "MAILBOX", **kwargs)
+
+    def _assert_dropped(self):
+        self.client.protocol.transport.abort.assert_called_once()
+        self.task.cancel.assert_called_once()
+
+    async def test_original_error_is_kept(self, mock_client):
+        with self.assertRaisesRegex(ConnectionResetError, "original"):
+            async with self._repository(mock_client):
+                raise ConnectionResetError("original")
+        self.client.logout.assert_not_called()
+        self._assert_dropped()
+
+    async def test_other_error_still_logs_out(self, mock_client):
+        with self.assertRaises(KeyError):
+            async with self._repository(mock_client):
+                raise KeyError("bug")
+        self.client.logout.assert_awaited_once()
+
+    async def test_failed_logout_is_not_raised(self, mock_client):
+        async with self._repository(mock_client):
+            self.client.logout.side_effect = TimeoutError
+        self._assert_dropped()
+
+    async def test_failed_login_drops_connection(self, mock_client):
+        repository = self._repository(mock_client)
+        self.client.login.side_effect = TimeoutError
+        with self.assertRaises(TimeoutError):
+            await repository.__aenter__()
+        self._assert_dropped()
+
+    async def test_failed_connect_without_transport(self, mock_client):
+        repository = self._repository(mock_client)
+        self.client.protocol.transport = None
+        self.client.wait_hello_from_server.side_effect = OSError("no route")
+        with self.assertRaisesRegex(OSError, "no route"):
+            await repository.__aenter__()
+
+    async def test_idle_without_answer_times_out(self, mock_client):
+        async def never_answers(timeout):
+            await asyncio.Event().wait()
+
+        repository = self._repository(mock_client, timeout=0.01)
+        self.client.idle_start.side_effect = never_answers
+        with self.assertRaises(TimeoutError):
+            await repository.wait_for_new_email_message()
