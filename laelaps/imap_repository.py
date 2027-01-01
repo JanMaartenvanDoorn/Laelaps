@@ -20,6 +20,9 @@ HEADERS_TO_FETCH = {
     "Date",
 }
 
+# Errors that mean the connection is lost or unusable. OSError includes TimeoutError, DNS and TLS errors.
+CONNECTION_ERRORS = (OSError, aioimaplib.AioImapException)
+
 
 class IMAPRepository:
     """Async context manager for the async imap SSL client.
@@ -53,6 +56,7 @@ class IMAPRepository:
         self.username = username
         self.password = password.get_secret_value()
         self.mailbox = mailbox
+        self.timeout = timeout
         self.logger.info("Initializing IMAP context.")
         self.imap_client = aioimaplib.IMAP4_SSL(
             host=host, timeout=timeout, ssl_context=ssl_context
@@ -64,7 +68,9 @@ class IMAPRepository:
         :return: asyncio Future.
 
         """
-        idle = await self.imap_client.idle_start(timeout=5)
+        # The library waits without a limit for the server to accept the IDLE command.
+        async with asyncio.timeout(self.timeout):
+            idle = await self.imap_client.idle_start(timeout=5)
         await self.imap_client.wait_server_push()
         self.imap_client.idle_done()
         return idle
@@ -110,6 +116,13 @@ class IMAPRepository:
         """
         await self.imap_client.uid("move", uid, target_folder)
 
+    def _drop_connection(self) -> None:
+        """Close the connection without a logout, for when the server no longer answers."""
+        for task in list(self.imap_client.tasks):
+            task.cancel()
+        if self.imap_client.protocol.transport is not None:
+            self.imap_client.protocol.transport.abort()
+
     async def __aenter__(self):
         """Enter context manager.
 
@@ -118,9 +131,13 @@ class IMAPRepository:
         :return: An instance of this class.
 
         """
-        await self.imap_client.wait_hello_from_server()
-        await self.imap_client.login(self.username, self.password)
-        await self.imap_client.select(mailbox=self.mailbox)
+        try:
+            await self.imap_client.wait_hello_from_server()
+            await self.imap_client.login(self.username, self.password)
+            await self.imap_client.select(mailbox=self.mailbox)
+        except CONNECTION_ERRORS:
+            self._drop_connection()
+            raise
         self.logger.info(
             "Logged in to IMAP server",
             host=self.imap_client.host,
@@ -128,15 +145,27 @@ class IMAPRepository:
         )
         return self
 
-    async def __aexit__(self, exc_type: type, exc_info: str, stack_info: str) -> None:
+    async def __aexit__(
+        self, exc_type: type | None, exc_info: str, stack_info: str
+    ) -> None:
         """Exit the context manager.
 
-        This makes sure we properly log out of the server even in case of exceptions.
+        This makes sure we properly log out of the server even in case of exceptions. When the connection itself failed,
+        a logout would only time out and hide the original error, so then the connection is dropped.
 
         :param exc_type: Exception type
         :param exc_info: Exception info
         :param stack_info: Stack trace
 
         """
-        await self.imap_client.logout()
+        if exc_type is not None and issubclass(exc_type, CONNECTION_ERRORS):
+            self._drop_connection()
+            return
+
+        try:
+            await self.imap_client.logout()
+        except CONNECTION_ERRORS as exception:
+            self.logger.warning("Could not log out.", error=repr(exception))
+            self._drop_connection()
+            return
         self.logger.info("Logged out of imap server.")
